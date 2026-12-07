@@ -277,6 +277,8 @@ policy_item :: proc(record: ^Task_Record) -> Policy_Item {
 	}
 }
 
+DEFAULT_MAX_EVENTS :: 4096
+
 @(private)
 emit_locked :: proc(
 	queue: ^Queue,
@@ -288,6 +290,11 @@ emit_locked :: proc(
 		event.task_id = record.id
 		event.state = record.state
 		event.code = record.outcome.code
+	}
+	if len(queue.events) - queue.event_offset >= DEFAULT_MAX_EVENTS {
+		queue.event_offset += 1
+		queue.dropped_events = min(queue.dropped_events, max(u64) - 1) + 1
+		compact_events_locked(queue)
 	}
 	if _, error := append(&queue.events, event); error != nil {
 		queue.dropped_events = min(queue.dropped_events, max(u64) - 1) + 1
@@ -728,7 +735,8 @@ watchdog_main :: proc(queue: ^Queue) {
 	for {
 		cancel_head, cancel_tail: ^Task_Record
 		sync.mutex_lock(&queue.mutex)
-		if queue.stopping && queue.running_count == 0 {
+		if queue.stopping && queue.running_count == 0 &&
+		   (queue.shutdown_mode != .Drain || len(queue.waiting) == 0) {
 			sync.mutex_unlock(&queue.mutex)
 			return
 		}

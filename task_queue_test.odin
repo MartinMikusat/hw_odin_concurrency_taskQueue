@@ -97,7 +97,7 @@ queue_respects_concurrency_and_priority_test :: proc(t: ^testing.T) {
 		{state = &state, value = 4, delay = 20 * time.Millisecond},
 	}
 	priorities := [4]int{0, 10, 5, 0}
-	for datum, index in data {
+	for _, index in data {
 		_, add_error := add(&queue, {
 			procedure = recording_task,
 			data = &data[index],
@@ -384,7 +384,7 @@ custom_policy_selects_eligible_tasks_test :: proc(t: ^testing.T) {
 		{state = &state, value = 3, delay = 30 * time.Millisecond},
 	}
 	classes := [3]Queue_Class{.Download, .Download, .Export}
-	for datum, index in data {
+	for _, index in data {
 		_, _ = add(&queue, {
 			procedure = recording_task,
 			data = &data[index],

@@ -194,7 +194,9 @@ Cancel_Call :: struct {
 Queue :: struct {
 	allocator:                 mem.Allocator,
 	mutex:                     sync.Mutex,
-	condition:                 sync.Cond,
+	workers_cond:              sync.Cond,
+	watchdog_cond:             sync.Cond,
+	waiters_cond:              sync.Cond,
 	records:                   [dynamic]^Task_Record,
 	waiting:                   [dynamic]^Task_Record,
 	events:                    [dynamic]Task_Event,
@@ -517,7 +519,11 @@ request_cancel_locked :: proc(
 			emit_locked(queue, .Cancelled, record)
 		}
 		emit_count_transitions_locked(queue, previous_waiting, previous_running)
-		sync.cond_broadcast(&queue.condition)
+		sync.cond_broadcast(&queue.waiters_cond)
+		if queue.stopping && len(queue.waiting) == 0 && queue.running_count == 0 {
+			sync.cond_broadcast(&queue.workers_cond)
+			sync.cond_signal(&queue.watchdog_cond)
+		}
 		if record.task.release_on_finish {
 			_ = release_record_locked(queue, record)
 		}
@@ -550,7 +556,6 @@ request_cancel_locked :: proc(
 			record = record,
 		}
 	}
-	sync.cond_broadcast(&queue.condition)
 	return call, true
 }
 
@@ -562,7 +567,7 @@ invoke_cancel_call :: proc(queue: ^Queue, call: Cancel_Call) {
 	call.procedure(call.data)
 	sync.mutex_lock(&queue.mutex)
 	call.record.cancel_callback_pending = false
-	sync.cond_broadcast(&queue.condition)
+	sync.cond_broadcast(&queue.workers_cond)
 	sync.mutex_unlock(&queue.mutex)
 }
 
@@ -629,7 +634,17 @@ finish_record_locked :: proc(
 		emit_locked(queue, .Next)
 	}
 	emit_count_transitions_locked(queue, previous_waiting, previous_running)
-	sync.cond_broadcast(&queue.condition)
+	sync.cond_broadcast(&queue.waiters_cond)
+	if queue.stopping && len(queue.waiting) == 0 && queue.running_count == 0 {
+		sync.cond_broadcast(&queue.workers_cond)
+		sync.cond_signal(&queue.watchdog_cond)
+	} else if len(queue.waiting) > 0 {
+		if queue.policy.select_procedure != nil {
+			sync.cond_broadcast(&queue.workers_cond)
+		} else {
+			sync.cond_signal(&queue.workers_cond)
+		}
+	}
 	if record.task.release_on_finish {
 		_ = release_record_locked(queue, record)
 	}
@@ -651,7 +666,7 @@ worker_main :: proc(queue: ^Queue) {
 			}
 			if queue.paused || len(queue.waiting) == 0 ||
 			   queue.running_count >= queue.concurrency {
-				sync.cond_wait(&queue.condition, &queue.mutex)
+				sync.cond_wait(&queue.workers_cond, &queue.mutex)
 				continue
 			}
 			now := now_locked(queue)
@@ -661,12 +676,12 @@ worker_main :: proc(queue: ^Queue) {
 					queue.rate_limited_event_active = true
 				}
 				delay := rate_wait_locked(queue, now)
-				_ = sync.cond_wait_with_timeout(&queue.condition, &queue.mutex, delay)
+				_ = sync.cond_wait_with_timeout(&queue.workers_cond, &queue.mutex, delay)
 				continue
 			}
 			index := select_waiting_index_locked(queue)
 			if index < 0 {
-				sync.cond_wait(&queue.condition, &queue.mutex)
+				sync.cond_wait(&queue.workers_cond, &queue.mutex)
 				continue
 			}
 			previous_waiting := len(queue.waiting)
@@ -693,7 +708,10 @@ worker_main :: proc(queue: ^Queue) {
 			}
 			emit_locked(queue, .Active, record)
 			emit_count_transitions_locked(queue, previous_waiting, previous_running)
-			sync.cond_broadcast(&queue.condition)
+			if timeout > 0 {
+				sync.cond_signal(&queue.watchdog_cond)
+			}
+			sync.cond_broadcast(&queue.waiters_cond)
 		}
 		sync.mutex_unlock(&queue.mutex)
 
@@ -708,7 +726,7 @@ worker_main :: proc(queue: ^Queue) {
 
 		sync.mutex_lock(&queue.mutex)
 		for record.cancel_callback_pending {
-			sync.cond_wait(&queue.condition, &queue.mutex)
+			sync.cond_wait(&queue.workers_cond, &queue.mutex)
 		}
 		record.finishing = true
 		finalize_procedure := record.task.finalize_procedure
@@ -762,9 +780,9 @@ watchdog_main :: proc(queue: ^Queue) {
 				if queue.clock_procedure != default_clock {
 					wait_duration = min(wait_duration, 10 * time.Millisecond)
 				}
-				_ = sync.cond_wait_with_timeout(&queue.condition, &queue.mutex, wait_duration)
+				_ = sync.cond_wait_with_timeout(&queue.watchdog_cond, &queue.mutex, wait_duration)
 			} else {
-				sync.cond_wait(&queue.condition, &queue.mutex)
+				sync.cond_wait(&queue.watchdog_cond, &queue.mutex)
 			}
 		}
 		sync.mutex_unlock(&queue.mutex)
@@ -884,7 +902,7 @@ add :: proc(queue: ^Queue, task: Task) -> (Task_ID, Add_Error) {
 	append(&queue.waiting, record)
 	emit_locked(queue, .Added, record)
 	queue.rate_limited_event_active = false
-	sync.cond_broadcast(&queue.condition)
+	sync.cond_signal(&queue.workers_cond)
 	return record.id, .None
 }
 
@@ -893,17 +911,82 @@ add_all :: proc(
 	tasks: []Task,
 	ids: ^[dynamic]Task_ID,
 ) -> Add_Error {
+	if queue == nil {
+		return .Invalid_Task
+	}
+	for task in tasks {
+		if task.procedure == nil {
+			return .Invalid_Task
+		}
+	}
+	if len(tasks) == 0 {
+		return .None
+	}
 	if ids != nil && (len(tasks) > max(int) - len(ids^) || reserve(ids, len(ids^) + len(tasks)) != nil) {
 		return .Allocation_Failed
 	}
+	sync.mutex_lock(&queue.mutex)
+	defer sync.mutex_unlock(&queue.mutex)
+	if queue.stopping {
+		return .Queue_Stopping
+	}
+	count := len(tasks)
+	if count > max(int) - len(queue.records) || count > max(int) - len(queue.waiting) ||
+	   reserve(&queue.records, len(queue.records) + count) != nil ||
+	   reserve(&queue.waiting, len(queue.waiting) + count) != nil ||
+	   queue.policy.select_procedure != nil && reserve(&queue.policy_items, len(queue.waiting) + count) != nil {
+		return .Allocation_Failed
+	}
+	assert(u64(count) <= max(u64) - queue.next_id)
+	assert(u64(count) <= max(u64) - queue.next_sequence)
+
+	initial_records := len(queue.records)
 	for task in tasks {
-		id, add_error := add(queue, task)
-		if add_error != .None {
-			return add_error
+		record, allocation_error := new(Task_Record, queue.allocator)
+		if allocation_error != nil || record == nil {
+			for staged in queue.records[initial_records:] {
+				delete(staged.task.label, queue.allocator)
+				free(staged, queue.allocator)
+			}
+			resize(&queue.records, initial_records)
+			return .Allocation_Failed
 		}
+		record^ = {
+			task = task,
+			state = .Waiting,
+		}
+		if len(task.label) > 0 {
+			label, label_error := strings.clone(task.label, queue.allocator)
+			if label_error != nil {
+				free(record, queue.allocator)
+				for staged in queue.records[initial_records:] {
+					delete(staged.task.label, queue.allocator)
+					free(staged, queue.allocator)
+				}
+				resize(&queue.records, initial_records)
+				return .Allocation_Failed
+			}
+			record.task.label = label
+		}
+		append(&queue.records, record)
+	}
+
+	for record in queue.records[initial_records:] {
+		record.id = Task_ID(queue.next_id)
+		record.sequence = queue.next_sequence
+		queue.next_id += 1
+		queue.next_sequence += 1
+		append(&queue.waiting, record)
 		if ids != nil {
-			append(ids, id)
+			append(ids, record.id)
 		}
+		emit_locked(queue, .Added, record)
+	}
+	queue.rate_limited_event_active = false
+	if count == 1 {
+		sync.cond_signal(&queue.workers_cond)
+	} else {
+		sync.cond_broadcast(&queue.workers_cond)
 	}
 	return .None
 }
@@ -923,7 +1006,7 @@ start :: proc(queue: ^Queue) {
 	}
 	sync.mutex_lock(&queue.mutex)
 	queue.paused = false
-	sync.cond_broadcast(&queue.condition)
+	sync.cond_broadcast(&queue.workers_cond)
 	sync.mutex_unlock(&queue.mutex)
 }
 
@@ -933,7 +1016,8 @@ wake :: proc(queue: ^Queue) {
 	}
 	sync.mutex_lock(&queue.mutex)
 	queue.rate_limited_event_active = false
-	sync.cond_broadcast(&queue.condition)
+	sync.cond_broadcast(&queue.workers_cond)
+	sync.cond_signal(&queue.watchdog_cond)
 	sync.mutex_unlock(&queue.mutex)
 }
 
@@ -984,7 +1068,11 @@ clear :: proc(queue: ^Queue) -> int {
 		emit_locked(queue, .Cleared)
 	}
 	emit_count_transitions_locked(queue, previous_waiting, previous_running)
-	sync.cond_broadcast(&queue.condition)
+	sync.cond_broadcast(&queue.waiters_cond)
+	if queue.stopping && queue.running_count == 0 {
+		sync.cond_broadcast(&queue.workers_cond)
+		sync.cond_signal(&queue.watchdog_cond)
+	}
 	return previous_waiting
 }
 
@@ -999,7 +1087,7 @@ set_priority :: proc(queue: ^Queue, id: Task_ID, priority: int) -> bool {
 		return false
 	}
 	record.task.priority = priority
-	sync.cond_broadcast(&queue.condition)
+	sync.cond_signal(&queue.workers_cond)
 	return true
 }
 
@@ -1018,7 +1106,7 @@ set_concurrency :: proc(queue: ^Queue, concurrency: int) -> bool {
 		}
 	}
 	queue.concurrency = concurrency
-	sync.cond_broadcast(&queue.condition)
+	sync.cond_broadcast(&queue.workers_cond)
 	return true
 }
 
@@ -1157,14 +1245,14 @@ wait_task :: proc(
 			}, true
 		}
 		if timeout <= 0 {
-			sync.cond_wait(&queue.condition, &queue.mutex)
+			sync.cond_wait(&queue.waiters_cond, &queue.mutex)
 			continue
 		}
 		remaining := timeout - time.tick_diff(started, time.tick_now())
 		if remaining <= 0 {
 			return {}, false
 		}
-		if !sync.cond_wait_with_timeout(&queue.condition, &queue.mutex, remaining) {
+		if !sync.cond_wait_with_timeout(&queue.waiters_cond, &queue.mutex, remaining) {
 			record = find_record_locked(queue, id)
 			if record != nil && terminal_state(record.state) {
 				return Task_Info{
@@ -1215,14 +1303,14 @@ wait_until :: proc(
 	defer sync.mutex_unlock(&queue.mutex)
 	for !condition_satisfied_locked(queue, condition, size_limit) {
 		if timeout <= 0 {
-			sync.cond_wait(&queue.condition, &queue.mutex)
+			sync.cond_wait(&queue.waiters_cond, &queue.mutex)
 			continue
 		}
 		remaining := timeout - time.tick_diff(started, time.tick_now())
 		if remaining <= 0 {
 			return false
 		}
-		if !sync.cond_wait_with_timeout(&queue.condition, &queue.mutex, remaining) {
+		if !sync.cond_wait_with_timeout(&queue.waiters_cond, &queue.mutex, remaining) {
 			return condition_satisfied_locked(queue, condition, size_limit)
 		}
 	}
@@ -1279,7 +1367,9 @@ queue_destroy :: proc(
 			}
 		}
 	}
-	sync.cond_broadcast(&queue.condition)
+	sync.cond_broadcast(&queue.workers_cond)
+	sync.cond_signal(&queue.watchdog_cond)
+	sync.cond_broadcast(&queue.waiters_cond)
 	sync.mutex_unlock(&queue.mutex)
 	invoke_cancel_chain(queue, cancel_head)
 	for worker in queue.workers {

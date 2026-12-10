@@ -86,3 +86,53 @@ event_loss_does_not_stop_execution :: proc(t: ^testing.T) {
 	testing.expect_value(t, info.state, Task_State.Completed)
 	testing.expect_value(t, info.outcome.code, 7)
 }
+
+@(test)
+add_all_is_atomic_on_invalid_or_allocation_failure :: proc(t: ^testing.T) {
+	// Invalid task mid-batch must leave queue and ids untouched.
+	{
+		queue: Queue
+		testing.expect_value(t, queue_init(&queue, {concurrency = 1, start_paused = true}), Init_Error.None)
+		defer queue_destroy(&queue)
+		ids := make([dynamic]Task_ID)
+		defer delete(ids)
+		tasks := [2]Task{
+			{procedure = recording_task, label = "first"},
+			{procedure = nil, label = "invalid"},
+		}
+		testing.expect_value(t, add_all(&queue, tasks[:], &ids), Add_Error.Invalid_Task)
+		testing.expect_value(t, len(ids), 0)
+		testing.expect_value(t, snapshot(&queue).waiting, 0)
+	}
+
+	// Allocation failure at any phase of add_all must roll back the entire batch with zero leaks.
+	for fail_phase in 1 ..= 6 {
+		fault := Fault_Allocator{backing = context.allocator}
+		allocator := mem.Allocator{procedure = fault_allocator_proc, data = &fault}
+		queue: Queue
+		testing.expect_value(t, queue_init(&queue, {concurrency = 1, start_paused = true, allocator = allocator}), Init_Error.None)
+		ids := make([dynamic]Task_ID)
+		tasks := [2]Task{
+			{procedure = recording_task, label = "batch-1"},
+			{procedure = recording_task, label = "batch-2"},
+		}
+		fault.fail_at = fault.attempts + fail_phase
+		err := add_all(&queue, tasks[:], &ids)
+		testing.expect(t, fault.triggered)
+		testing.expect_value(t, err, Add_Error.Allocation_Failed)
+		testing.expect_value(t, len(ids), 0)
+		testing.expect_value(t, snapshot(&queue).waiting, 0)
+
+		// Subsequent retry succeeds cleanly starting at Task_ID(1).
+		fault.fail_at = 0
+		testing.expect_value(t, add_all(&queue, tasks[:], &ids), Add_Error.None)
+		testing.expect_value(t, len(ids), 2)
+		testing.expect_value(t, ids[0], Task_ID(1))
+		testing.expect_value(t, ids[1], Task_ID(2))
+		testing.expect_value(t, snapshot(&queue).waiting, 2)
+
+		delete(ids)
+		queue_destroy(&queue)
+		testing.expect_value(t, fault.live, 0)
+	}
+}

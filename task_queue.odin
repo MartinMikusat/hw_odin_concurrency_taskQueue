@@ -247,14 +247,8 @@ find_record_locked :: proc(queue: ^Queue, id: Task_ID) -> ^Task_Record {
 
 @(private)
 snapshot_locked :: proc(queue: ^Queue) -> Queue_Snapshot {
-	terminal := 0
-	for record in queue.records {
-		#partial switch record.state {
-		case .Completed, .Failed, .Cancelled, .Timed_Out:
-			terminal += 1
-		case:
-		}
-	}
+	terminal := len(queue.records) - len(queue.waiting) - queue.running_count
+	assert(terminal >= 0)
 	return {
 		waiting = len(queue.waiting),
 		running = queue.running_count,
@@ -742,25 +736,33 @@ watchdog_main :: proc(queue: ^Queue) {
 		}
 		now := now_locked(queue)
 		has_deadline := false
+		nearest_wait: time.Duration
 		for record in queue.records {
 			if record.state != .Running ||
 			   record.deadline._nsec == 0 ||
 			   record.timeout_requested {
 				continue
 			}
-			has_deadline = true
-			if time.tick_diff(record.deadline, now) >= 0 {
+			remaining := time.tick_diff(now, record.deadline)
+			if remaining <= 0 {
 				if call, changed := request_cancel_locked(queue, record, true); changed &&
 				   call.procedure != nil {
 					append_cancel_call(&cancel_head, &cancel_tail, call)
 				}
+			} else if !has_deadline || remaining < nearest_wait {
+				has_deadline = true
+				nearest_wait = remaining
 			}
 		}
 		// Untimed work and an idle queue need no watchdog ticks. Task starts,
 		// completions and shutdown all signal this condition.
 		if cancel_head == nil {
 			if has_deadline {
-				_ = sync.cond_wait_with_timeout(&queue.condition, &queue.mutex, 10 * time.Millisecond)
+				wait_duration := max(time.Nanosecond, nearest_wait)
+				if queue.clock_procedure != default_clock {
+					wait_duration = min(wait_duration, 10 * time.Millisecond)
+				}
+				_ = sync.cond_wait_with_timeout(&queue.condition, &queue.mutex, wait_duration)
 			} else {
 				sync.cond_wait(&queue.condition, &queue.mutex)
 			}
@@ -806,7 +808,7 @@ queue_init :: proc(queue: ^Queue, options: Queue_Options) -> Init_Error {
 		next_sequence = 1,
 		concurrency = options.concurrency,
 		paused = options.start_paused,
-		default_timeout = options.default_timeout,
+		default_timeout = max(time.Duration(0), options.default_timeout),
 		interval_cap = options.interval_cap,
 		interval = options.interval,
 		carryover_interval_count = options.carryover_interval_count,
@@ -1159,8 +1161,22 @@ wait_task :: proc(
 			continue
 		}
 		remaining := timeout - time.tick_diff(started, time.tick_now())
-		if remaining <= 0 ||
-		   !sync.cond_wait_with_timeout(&queue.condition, &queue.mutex, remaining) {
+		if remaining <= 0 {
+			return {}, false
+		}
+		if !sync.cond_wait_with_timeout(&queue.condition, &queue.mutex, remaining) {
+			record = find_record_locked(queue, id)
+			if record != nil && terminal_state(record.state) {
+				return Task_Info{
+					id = record.id,
+					state = record.state,
+					priority = record.task.priority,
+					outcome = record.outcome,
+					cancel_requested = record.cancel_requested,
+					timeout_requested = record.timeout_requested,
+					label = record.task.label,
+				}, true
+			}
 			return {}, false
 		}
 	}
@@ -1203,9 +1219,11 @@ wait_until :: proc(
 			continue
 		}
 		remaining := timeout - time.tick_diff(started, time.tick_now())
-		if remaining <= 0 ||
-		   !sync.cond_wait_with_timeout(&queue.condition, &queue.mutex, remaining) {
+		if remaining <= 0 {
 			return false
+		}
+		if !sync.cond_wait_with_timeout(&queue.condition, &queue.mutex, remaining) {
+			return condition_satisfied_locked(queue, condition, size_limit)
 		}
 	}
 	return true
